@@ -8,6 +8,10 @@ const LOCAL_APIC_BASE: u32 = 0xFEE0_0000;
 const ICR_LOW: u32 = 0x300;
 const ICR_HIGH: u32 = 0x310;
 
+const EOI_REG: u32 = 0xB0;
+const SVR_REG: u32 = 0xF0;
+const SVR_APIC_ENABLE: u32 = 1 << 8;
+
 const ICR_DELIVERY_STATUS_PENDING: u32 = 1 << 12;
 
 const INIT_ASSERT: u32 = 0x0000_4500;
@@ -61,5 +65,32 @@ pub unsafe fn start_ap(apic_id: u32) {
             wait_for_send_idle();
         }
         spin_delay(200_000);
+    }
+}
+
+/// Sends a normal fixed-vector IPI to `apic_id` -- used for the flush-VGA
+/// signal after the hotkey switch patches that core's page table.
+pub unsafe fn send_ipi(apic_id: u32, vector: u8) {
+    unsafe {
+        write_reg(ICR_HIGH, apic_id << 24);
+        write_reg(ICR_LOW, vector as u32);
+        wait_for_send_idle();
+    }
+}
+
+/// Must be called by an ISR before returning, or this core's local APIC
+/// won't deliver another interrupt at this (or lower) priority.
+pub unsafe fn send_eoi() {
+    unsafe {
+        write_reg(EOI_REG, 0);
+    }
+}
+
+/// Makes sure this core's local APIC will actually accept fixed-vector
+/// IPIs (INIT/SIPI/NMI bypass this, but ordinary IPIs don't).
+pub unsafe fn enable_local_apic() {
+    unsafe {
+        let svr = read_reg(SVR_REG);
+        write_reg(SVR_REG, svr | SVR_APIC_ENABLE);
     }
 }

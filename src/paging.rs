@@ -21,6 +21,18 @@ const HYPERVISOR_WINDOW_BASE: u32 = 0x0040_0000;
 // (0xFEE00000).
 const APIC_WINDOW_BASE: u32 = 0xFEC0_0000;
 
+pub const VGA_ADDR: u32 = 0x000B_8000;
+const VGA_PAGE_INDEX: usize = (VGA_ADDR / 4096) as usize;
+
+/// Fixed alias for real VGA physical memory that never gets repointed by
+/// the hotkey switch (unlike VGA_ADDR, which is switchable per core).
+/// The switch ISR needs a way to reach real VGA regardless of which way
+/// the requesting core's *own* 0xB8000 currently points -- without this,
+/// reading "what's on screen right now" while switching the BSP itself
+/// out would read the BSP's own shadow page instead.
+pub const VGA_ALIAS_ADDR: u32 = 0x000B_9000;
+const VGA_ALIAS_PAGE_INDEX: usize = (VGA_ALIAS_ADDR / 4096) as usize;
+
 #[repr(align(4096))]
 pub struct PageTable([u32; 1024]);
 
@@ -60,8 +72,14 @@ impl AddressSpace {
     /// `link_low`/`span` describe the unikernel's linked vaddr window
     /// (e.g. 0x100000, 0x7000); vaddr in that window is redirected to
     /// `partition_base + (vaddr - link_low)`. Everything else in the low
-    /// 4MB (VGA text buffer, low memory) stays identity-mapped.
-    pub unsafe fn build(&mut self, link_low: u32, span: u32, partition_base: u32) {
+    /// 4MB (low memory) stays identity-mapped, except vaddr 0xB8000 (the
+    /// VGA text buffer), which is pointed at `vga_target` -- either real
+    /// VGA if this core starts out active, or a private shadow page if
+    /// not. The hotkey switch later repoints this per core independently
+    /// of whatever the unikernel itself expects, which is what lets two
+    /// cores share the one physical VGA buffer without stepping on each
+    /// other.
+    pub unsafe fn build(&mut self, link_low: u32, span: u32, partition_base: u32, vga_target: u32) {
         for i in 0..1024u32 {
             let vaddr = i * 4096;
             let paddr = if vaddr >= link_low && vaddr < link_low + span {
@@ -71,6 +89,8 @@ impl AddressSpace {
             };
             self.low_table.0[i as usize] = (paddr & 0xFFFF_F000) | PAGE_PRESENT | PAGE_WRITABLE;
         }
+        self.low_table.0[VGA_PAGE_INDEX] = (vga_target & 0xFFFF_F000) | PAGE_PRESENT | PAGE_WRITABLE;
+        self.low_table.0[VGA_ALIAS_PAGE_INDEX] = (VGA_ADDR & 0xFFFF_F000) | PAGE_PRESENT | PAGE_WRITABLE;
 
         for e in self.directory.0.iter_mut() {
             *e = 0;
@@ -109,5 +129,19 @@ impl AddressSpace {
                 options(nostack),
             );
         }
+    }
+
+    /// Repoints vaddr 0xB8000 at a different physical page. Callers must
+    /// follow up with an `invlpg`/TLB flush on whichever core actually
+    /// uses this address space -- writing the table alone doesn't affect
+    /// a core's already-cached translation.
+    pub unsafe fn set_vga_target(&mut self, phys_addr: u32) {
+        self.low_table.0[VGA_PAGE_INDEX] = (phys_addr & 0xFFFF_F000) | PAGE_PRESENT | PAGE_WRITABLE;
+    }
+}
+
+pub unsafe fn invalidate_vga_page() {
+    unsafe {
+        core::arch::asm!("invlpg [{0}]", in(reg) VGA_ADDR, options(nostack));
     }
 }

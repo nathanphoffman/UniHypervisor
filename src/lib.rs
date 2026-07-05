@@ -2,10 +2,14 @@
 
 mod apic;
 mod elf;
+mod hotkey;
+mod idt;
+mod io;
 mod loader;
 mod multiboot;
 mod paging;
-mod serial;
+mod pic;
+pub(crate) mod serial;
 
 use core::fmt::Write;
 use core::panic::PanicInfo;
@@ -21,8 +25,8 @@ const PARTITION_A_BASE: u32 = 0x0010_0000;
 /// Pluto). Sits right after the hypervisor's own 4M-8M identity window.
 const PARTITION_B_BASE: u32 = 0x0080_0000;
 
-static mut BSP_ADDRESS_SPACE: paging::AddressSpace = paging::AddressSpace::new();
-static mut AP_ADDRESS_SPACE: paging::AddressSpace = paging::AddressSpace::new();
+pub(crate) static mut BSP_ADDRESS_SPACE: paging::AddressSpace = paging::AddressSpace::new();
+pub(crate) static mut AP_ADDRESS_SPACE: paging::AddressSpace = paging::AddressSpace::new();
 
 /// The module the AP should boot, stashed here by the BSP before it sends
 /// the SIPI -- the AP has no other way to learn where its unikernel lives,
@@ -68,6 +72,7 @@ fn vga_print_at(row: usize, col: usize, s: &str) {
 unsafe fn boot_unikernel_from_module(
     module: multiboot::ModuleEntry,
     partition_base: u32,
+    vga_target: u32,
     address_space: &mut paging::AddressSpace,
     serial: &mut SerialPort,
     label: &str,
@@ -95,11 +100,18 @@ unsafe fn boot_unikernel_from_module(
 
     unsafe {
         loader::load_into_partition(&image, module.mod_start as *const u8, link_low, partition_base);
-        address_space.build(link_low, span, partition_base);
+        address_space.build(link_low, span, partition_base, vga_target);
         address_space.enable();
+
+        // IDTR and the local APIC's software-enable bit are per-core
+        // state -- each core has to set these up for itself, even though
+        // the IDT contents and PIC setup are shared/global.
+        idt::load();
+        apic::enable_local_apic();
+        core::arch::asm!("sti");
     }
 
-    writeln!(serial, "{label}: paging enabled, jumping to unikernel entry").ok();
+    writeln!(serial, "{label}: paging enabled, interrupts on, jumping to unikernel entry").ok();
 
     type EntryFn = unsafe extern "C" fn() -> !;
     let entry: EntryFn = unsafe { core::mem::transmute::<usize, EntryFn>(image.entry() as usize) };
@@ -120,7 +132,14 @@ pub extern "C" fn ap_entry() -> ! {
     unsafe {
         #[allow(static_mut_refs)]
         let address_space = &mut AP_ADDRESS_SPACE;
-        boot_unikernel_from_module(module_b, PARTITION_B_BASE, address_space, &mut serial, "AP")
+        boot_unikernel_from_module(
+            module_b,
+            PARTITION_B_BASE,
+            hotkey::initial_ap_vga_target(),
+            address_space,
+            &mut serial,
+            "AP",
+        )
     }
 }
 
@@ -143,6 +162,15 @@ pub extern "C" fn hv_main(multiboot_info: *const u32) -> ! {
         }
         Some(mods) => mods,
     };
+
+    unsafe {
+        idt::set_gate(pic::IRQ1_VECTOR, keyboard_isr_stub as *const () as usize as u32);
+        idt::set_gate(hotkey::FLUSH_VGA_VECTOR, flush_vga_isr_stub as *const () as usize as u32);
+        idt::set_gate(8, exc_df_stub as *const () as usize as u32);
+        idt::set_gate(13, exc_gp_stub as *const () as usize as u32);
+        idt::set_gate(14, exc_pf_stub as *const () as usize as u32);
+        pic::remap_and_mask_all_but_keyboard();
+    }
 
     if mods.len() >= 2 {
         let module_b = mods.get(1);
@@ -188,8 +216,44 @@ pub extern "C" fn hv_main(multiboot_info: *const u32) -> ! {
     unsafe {
         #[allow(static_mut_refs)]
         let address_space = &mut BSP_ADDRESS_SPACE;
-        boot_unikernel_from_module(module_a, PARTITION_A_BASE, address_space, &mut serial, "BSP")
+        boot_unikernel_from_module(
+            module_a,
+            PARTITION_A_BASE,
+            paging::VGA_ADDR,
+            address_space,
+            &mut serial,
+            "BSP",
+        )
     }
+}
+
+extern "C" {
+    fn keyboard_isr_stub();
+    fn flush_vga_isr_stub();
+    fn exc_df_stub();
+    fn exc_gp_stub();
+    fn exc_pf_stub();
+}
+
+#[no_mangle]
+pub extern "C" fn exc_df_rust() {
+    let mut serial = SerialPort;
+    writeln!(serial, "EXCEPTION: double fault").ok();
+    halt();
+}
+
+#[no_mangle]
+pub extern "C" fn exc_gp_rust() {
+    let mut serial = SerialPort;
+    writeln!(serial, "EXCEPTION: general protection fault").ok();
+    halt();
+}
+
+#[no_mangle]
+pub extern "C" fn exc_pf_rust() {
+    let mut serial = SerialPort;
+    writeln!(serial, "EXCEPTION: page fault").ok();
+    halt();
 }
 
 fn halt() -> ! {
