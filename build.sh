@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 nasm -f elf32 boot.asm -o boot.o
+nasm -f bin -DTRAMPOLINE_BASE=0x8000 trampoline.asm -o trampoline.bin
 
 cargo +nightly build \
     -Z build-std=core,alloc,compiler_builtins \

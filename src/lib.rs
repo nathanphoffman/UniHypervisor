@@ -1,6 +1,39 @@
 #![no_std]
 
+mod apic;
+mod elf;
+mod loader;
+mod multiboot;
+mod paging;
+mod serial;
+
+use core::fmt::Write;
 use core::panic::PanicInfo;
+use serial::SerialPort;
+
+/// Physical base of the partition backing the BSP's unikernel (Hello
+/// Earth). Chosen to equal the unikernel's own linked address (0x100000)
+/// so its window needs no translation on this core -- the hypervisor
+/// itself was relinked to 4M (see linker.ld) to free this range up.
+const PARTITION_A_BASE: u32 = 0x0010_0000;
+
+/// Physical base of the partition backing the AP's unikernel (Hello
+/// Pluto). Sits right after the hypervisor's own 4M-8M identity window.
+const PARTITION_B_BASE: u32 = 0x0080_0000;
+
+static mut BSP_ADDRESS_SPACE: paging::AddressSpace = paging::AddressSpace::new();
+static mut AP_ADDRESS_SPACE: paging::AddressSpace = paging::AddressSpace::new();
+
+/// The module the AP should boot, stashed here by the BSP before it sends
+/// the SIPI -- the AP has no other way to learn where its unikernel lives,
+/// since a STARTUP IPI only hands it a CS:IP, no arguments.
+static mut MODULE_B: Option<multiboot::ModuleEntry> = None;
+
+#[repr(align(16))]
+struct ApStack([u8; 16384]);
+static mut AP_STACK: ApStack = ApStack([0; 16384]);
+
+static TRAMPOLINE: &[u8] = include_bytes!("../trampoline.bin");
 
 const VGA_BUFFER: *mut u8 = 0xb8000 as *mut u8;
 const VGA_COLS: usize = 80;
@@ -28,26 +61,138 @@ fn vga_print_at(row: usize, col: usize, s: &str) {
     }
 }
 
-unsafe fn serial_write_byte(byte: u8) {
+/// Copies `module`'s PT_LOAD segments into `partition_base`, builds and
+/// enables `address_space` so the unikernel's linked vaddr window resolves
+/// there, then jumps to its entry point. Shared by both the BSP and AP
+/// paths -- same sequence, different module/partition/address space.
+unsafe fn boot_unikernel_from_module(
+    module: multiboot::ModuleEntry,
+    partition_base: u32,
+    address_space: &mut paging::AddressSpace,
+    serial: &mut SerialPort,
+    label: &str,
+) -> ! {
+    let size = module.mod_end - module.mod_start;
+    let image = match unsafe { elf::Elf32::parse(module.mod_start as *const u8, size as usize) } {
+        Some(image) => image,
+        None => {
+            writeln!(serial, "{label}: module is not a valid ELF32 image").ok();
+            halt();
+        }
+    };
+
+    let link_low = loader::link_low(&image);
+    let span = loader::span(&image, link_low);
+    writeln!(
+        serial,
+        "{label}: link_low={:#010x} span={:#x} entry={:#010x} -> partition_base={:#010x}",
+        link_low,
+        span,
+        image.entry(),
+        partition_base
+    )
+    .ok();
+
     unsafe {
-        core::arch::asm!("out dx, al", in("dx") 0x3f8u16, in("al") byte);
+        loader::load_into_partition(&image, module.mod_start as *const u8, link_low, partition_base);
+        address_space.build(link_low, span, partition_base);
+        address_space.enable();
     }
+
+    writeln!(serial, "{label}: paging enabled, jumping to unikernel entry").ok();
+
+    type EntryFn = unsafe extern "C" fn() -> !;
+    let entry: EntryFn = unsafe { core::mem::transmute::<usize, EntryFn>(image.entry() as usize) };
+    unsafe { entry() }
 }
 
-fn serial_print(s: &str) {
-    for byte in s.bytes() {
-        unsafe {
-            serial_write_byte(byte);
-        }
+#[no_mangle]
+pub extern "C" fn ap_entry() -> ! {
+    let mut serial = SerialPort;
+    writeln!(serial, "AP: alive").ok();
+
+    #[allow(static_mut_refs)]
+    let module_b = unsafe { MODULE_B }.unwrap_or_else(|| {
+        writeln!(serial, "AP: no module assigned").ok();
+        halt();
+    });
+
+    unsafe {
+        #[allow(static_mut_refs)]
+        let address_space = &mut AP_ADDRESS_SPACE;
+        boot_unikernel_from_module(module_b, PARTITION_B_BASE, address_space, &mut serial, "AP")
     }
 }
 
 #[no_mangle]
-pub extern "C" fn hv_main(_multiboot_info: *const u32) -> ! {
+pub extern "C" fn hv_main(multiboot_info: *const u32) -> ! {
     vga_clear();
-    vga_print_at(0, 0, "UniHypervisor: stage 0 alive (single core, no unikernels loaded)");
-    serial_print("UniHypervisor: stage 0 alive (single core, no unikernels loaded)\n");
+    vga_print_at(0, 0, "UniHypervisor: stage 1 (bringing up unikernels)");
 
+    let mut serial = SerialPort;
+    writeln!(serial, "UniHypervisor: stage 1 alive").ok();
+
+    let mods = match unsafe { multiboot::modules(multiboot_info) } {
+        None => {
+            writeln!(serial, "no multiboot modules found (missing -initrd?)").ok();
+            halt();
+        }
+        Some(mods) if mods.len() < 1 => {
+            writeln!(serial, "expected at least 1 multiboot module, found {}", mods.len()).ok();
+            halt();
+        }
+        Some(mods) => mods,
+    };
+
+    if mods.len() >= 2 {
+        let module_b = mods.get(1);
+        writeln!(
+            serial,
+            "module 1 (AP unikernel): [{:#010x}..{:#010x})",
+            module_b.mod_start, module_b.mod_end
+        )
+        .ok();
+        unsafe {
+            MODULE_B = Some(module_b);
+        }
+
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                TRAMPOLINE.as_ptr(),
+                apic::TRAMPOLINE_BASE as *mut u8,
+                TRAMPOLINE.len(),
+            );
+
+            #[allow(static_mut_refs)]
+            let stack_top = AP_STACK.0.as_ptr().add(AP_STACK.0.len()) as u32;
+            let entry_ptr = ap_entry as *const () as usize as u32;
+
+            ((apic::TRAMPOLINE_BASE + 8) as *mut u32).write_volatile(stack_top);
+            ((apic::TRAMPOLINE_BASE + 12) as *mut u32).write_volatile(entry_ptr);
+
+            writeln!(serial, "starting AP (apic id {})...", apic::AP_APIC_ID).ok();
+            apic::start_ap(apic::AP_APIC_ID);
+        }
+    } else {
+        writeln!(serial, "only 1 module found, running single-core").ok();
+    }
+
+    let module_a = mods.get(0);
+    writeln!(
+        serial,
+        "module 0 (BSP unikernel): [{:#010x}..{:#010x})",
+        module_a.mod_start, module_a.mod_end
+    )
+    .ok();
+
+    unsafe {
+        #[allow(static_mut_refs)]
+        let address_space = &mut BSP_ADDRESS_SPACE;
+        boot_unikernel_from_module(module_a, PARTITION_A_BASE, address_space, &mut serial, "BSP")
+    }
+}
+
+fn halt() -> ! {
     loop {
         unsafe {
             core::arch::asm!("hlt");
@@ -57,6 +202,8 @@ pub extern "C" fn hv_main(_multiboot_info: *const u32) -> ! {
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
+    let mut serial = SerialPort;
+    writeln!(serial, "PANIC").ok();
     loop {
         unsafe {
             core::arch::asm!("hlt");
