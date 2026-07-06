@@ -27,7 +27,23 @@ impl Modules {
     }
 }
 
+const FLAG_MEMINFO: u32 = 1 << 1;
 const FLAG_MODS: u32 = 1 << 3;
+
+/// Total contiguous RAM starting at physical 0, computed from the
+/// Multiboot `mem_upper` field (KB of contiguous memory above 1MB, up to
+/// the first memory hole) -- all we need for our flat physical-address
+/// partitioning.
+///
+/// Safety: same as `modules`.
+pub unsafe fn total_ram_bytes(info: *const u32) -> Option<u64> {
+    let flags = unsafe { info.read_unaligned() };
+    if flags & FLAG_MEMINFO == 0 {
+        return None;
+    }
+    let mem_upper_kb = unsafe { info.add(2).read_unaligned() } as u64;
+    Some(1024 * 1024 + mem_upper_kb * 1024)
+}
 
 /// Safety: `info` must be the multiboot info pointer handed to us by the
 /// bootloader in EBX, still valid (i.e. within RAM QEMU/GRUB set up).
