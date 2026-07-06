@@ -1,17 +1,17 @@
 #![no_std]
 
-mod acpi;
-mod apic;
-mod elf;
+mod boot;
+mod cpu;
+mod guest;
 mod hotkey;
-mod idt;
-mod io;
-mod loader;
-mod multiboot;
-mod paging;
-mod pic;
-pub(crate) mod serial;
-mod topology;
+
+// Re-exported at the crate root so every existing `crate::apic`,
+// `paging::`-style reference throughout the codebase keeps resolving
+// unchanged regardless of which subfolder (cpu/boot/guest) a module
+// actually lives in.
+pub(crate) use boot::{acpi, multiboot, topology};
+pub(crate) use cpu::{apic, idt, io, paging, pic, serial};
+pub(crate) use guest::{elf, loader};
 
 use core::fmt::Write;
 use core::panic::PanicInfo;
